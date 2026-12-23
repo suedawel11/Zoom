@@ -13,7 +13,6 @@ import { fileURLToPath } from "url";
 import { Pool } from "pg";
 import { WebSocketServer } from "ws";
 import rateLimit from "express-rate-limit";
-import { Bot, InlineKeyboard } from "grammy";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,10 +49,8 @@ const TB_NAME = process.env.TB_NAME || "Zoma Bingo";
 const MIN_DEPOSIT = Number(process.env.MIN_DEPOSIT || 10);
 const MAX_DEPOSIT = Number(process.env.MAX_DEPOSIT || 50000);
 const MIN_DEPOSIT_FOR_WITHDRAWAL = Number(process.env.MIN_DEPOSIT_FOR_WITHDRAWAL || 100);
-
 const REFERRAL_BONUS_INVITER = Number(process.env.REFERRAL_BONUS_INVITER || 20);
 const BOT_USERNAME = process.env.BOT_USERNAME || "Biinnngobot";
-
 const TB_RECEIVER_NAME = String(process.env.TB_RECEIVER_NAME || "helen yohaness bitew").trim().toLowerCase();
 
 // ============================================================
@@ -226,15 +223,6 @@ app.use(express.static(path.join(__dirname, "public")));
 
 let startupReady = false;
 
-app.get("/health", (req, res) => {
-  res.status(200).json({
-    ok: true, ready: startupReady,
-    uptime: Math.floor(process.uptime()),
-    game: game?.phase || "starting",
-    bots: BOT_COUNT
-  });
-});
-
 const apiLimiter = rateLimit({ windowMs: 1000, max: 20, standardHeaders: true, legacyHeaders: false });
 app.use("/api", apiLimiter);
 
@@ -328,11 +316,21 @@ function cardFor(no) {
   return card;
 }
 
+function winningPattern(card, drawnSet) {
+  const marked = card.map(row => row.map(n => n === 0 || drawnSet.has(n)));
+  for (let r = 0; r < 5; r++) if (marked[r].every(Boolean)) return `Row ${r + 1}`;
+  for (let c = 0; c < 5; c++) if (marked.every(row => row[c])) return `Column ${c + 1}`;
+  if ([0,1,2,3,4].every(i => marked[i][i])) return "Diagonal ↘";
+  if ([0,1,2,3,4].every(i => marked[i][4 - i])) return "Diagonal ↙";
+  const corners = [marked[0][0], marked[0][4], marked[4][0], marked[4][4]];
+  if (corners.every(Boolean)) return "Four Corners";
+  return null;
+}
+
 // ============================================================
 // GAME STATE
 // ============================================================
 
-// Prevent a previous lobby's bot-purchase loop from continuing into a new lobby.
 let botLobbyRun = 0;
 
 const game = {
@@ -349,7 +347,11 @@ function publicState(forTgId) {
     if (String(entry.owner) === String(forTgId)) cardsForUser.push({ no: entry.cardNo, card: cardFor(entry.cardNo) });
   }
   const taken = [...new Set([...game.cards.values()].map(e => e.cardNo).concat([...game.pendingCards]))];
-  const winnerPayload = game.winner ? { names: game.winner.names, prize: game.winner.prize, card: game.winner.card, you: game.winner.tgId === forTgId } : null;
+  const winnerPayload = game.winner ? {
+    names: game.winner.names, prize: game.winner.prize,
+    card: game.winner.card, you: game.winner.tgId === forTgId,
+    winners: game.winner.winners
+  } : null;
   return {
     type: "state", phase: game.phase, countdown: game.countdown, drawn: game.drawn,
     prize: drawnPrize(), players: [...game.players.values()].filter(p => !p.isBot).length,
@@ -388,17 +390,15 @@ async function startLobby() {
   game.bots = [];
   game.winner = null;
   game.prize = 0;
-  game.botSetup = false;
+  game.botSetup = true;
 
   sendState();
-
-  // Start the lobby countdown immediately while bots buy cards in batches.
   startCountdown();
   addBots(runId).catch(err => console.error("bot lobby setup:", err));
 }
 
 function startCountdown() {
-  if (game.phase !== "lobby" || game.botSetup || game.lobbyTimer) return;
+  if (game.phase !== "lobby" || game.lobbyTimer) return;
   game.countdown = LOBBY_COUNTDOWN;
   sendState();
   game.lobbyTimer = setInterval(() => {
@@ -416,7 +416,6 @@ function startCountdown() {
 async function addBots(runId = botLobbyRun) {
   const taken = new Set([...game.cards.values()].map(e => e.cardNo));
 
-  // Three bots each buy one card per batch; batches are one second apart.
   for (let i = 0; i < BOT_COUNT; i += 3) {
     if (runId !== botLobbyRun || game.phase !== "lobby") break;
 
@@ -434,10 +433,7 @@ async function addBots(runId = botLobbyRun) {
       do {
         cardNo = 1 + Math.floor(Math.random() * TOTAL_CARDS);
         attempts++;
-      } while (
-        (taken.has(cardNo) || game.pendingCards.has(cardNo)) &&
-        attempts < 2000
-      );
+      } while ((taken.has(cardNo) || game.pendingCards.has(cardNo)) && attempts < 2000);
 
       if (taken.has(cardNo) || game.pendingCards.has(cardNo)) continue;
 
@@ -465,4 +461,550 @@ async function addBots(runId = botLobbyRun) {
           params
         );
       } catch (err) {
-        
+        console.error("bot balance batch update:", err);
+      }
+    }
+
+    sendState();
+    await new Promise(r => setTimeout(r, 800));
+  }
+
+  game.botSetup = false;
+  sendState();
+}
+
+async function startRound() {
+  if (game.phase === "playing" || game.phase === "over") return;
+  clearInterval(game.lobbyTimer); game.lobbyTimer = null;
+  game.phase = "playing";
+  game.countdown = null;
+  sendState();
+
+  try {
+    await pool.query(
+      `INSERT INTO rounds (round_number, phase, drawn, prize)
+       VALUES ((SELECT COALESCE(MAX(round_number),0)+1 FROM rounds), 'playing', $1, $2)`,
+      [game.drawn, drawnPrize()]
+    );
+  } catch (err) { console.error("round insert:", err); }
+
+  game.callTimer = setInterval(callNext, CALL_INTERVAL_MS);
+  setTimeout(callNext, 1500);
+}
+
+function callNext() {
+  if (game.phase !== "playing") return;
+  const remaining = [];
+  for (let n = 1; n <= 75; n++) if (!game.drawnSet.has(n)) remaining.push(n);
+  if (!remaining.length) return finishRound(null);
+
+  const n = remaining[Math.floor(Math.random() * remaining.length)];
+  game.drawn.push(n);
+  game.drawnSet.add(n);
+
+  const winners = findWinners();
+  if (winners.length) return finishRound(winners);
+  sendState();
+}
+
+function findWinners() {
+  const found = [];
+  for (const entry of game.cards.values()) {
+    const pattern = winningPattern(cardFor(entry.cardNo), game.drawnSet);
+    if (!pattern) continue;
+    const ownerNum = Number(entry.owner), isBot = ownerNum >= BOT_ID_BASE;
+    const bot = isBot ? game.bots.find(b => b.tgId === ownerNum) : null;
+    const player = game.players.get(ownerNum);
+    found.push({
+      names: isBot ? (bot ? bot.names : [pickBotName(ownerNum - BOT_ID_BASE)])
+        : (player ? player.names : ["Player"]),
+      card: entry.cardNo, tgId: ownerNum, owner: entry.owner, pattern, isBot
+    });
+  }
+  const seen = new Set();
+  return found.filter(w => {
+    const k = String(w.owner);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+async function finishRound(winners) {
+  clearInterval(game.callTimer); game.callTimer = null;
+  game.phase = "over";
+
+  const allWinners = Array.isArray(winners) ? winners : (winners ? [winners] : []);
+  const poolPrize = drawnPrize();
+  const share = allWinners.length ? Math.floor((poolPrize / allWinners.length) * 100) / 100 : 0;
+
+  game.winner = allWinners.length ? {
+    names: allWinners.flatMap(w => w.names),
+    card: allWinners[0].card,
+    prize: poolPrize,
+    winners: allWinners.map(w => ({ names: w.names, card: w.card, pattern: w.pattern, prize: share, isBot: w.isBot })),
+    tgId: null
+  } : null;
+
+  for (const winner of allWinners) if (winner.tgId) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`UPDATE users SET balance = balance + $1, updated_at = NOW() WHERE telegram_id = $2`, [share, winner.tgId]);
+      await client.query(`INSERT INTO transactions (telegram_id, type, amount, status, note) VALUES ($1,'win',$2,'completed',$3)`, [winner.tgId, share, `Card #${winner.card} · ${winner.pattern}`]);
+      await client.query("COMMIT");
+    } catch (e) { await client.query("ROLLBACK"); console.error("payout:", e); }
+    finally { client.release(); }
+  }
+
+  broadcastWinnerPopup({
+    winners: allWinners.map(w => ({
+      names: w.names, cardNo: w.card, prize: share, pattern: w.pattern,
+      isBot: w.isBot, card: cardFor(w.card)
+    })),
+    names: allWinners.flatMap(w => w.names),
+    cardNo: allWinners[0]?.card ?? null,
+    prize: poolPrize,
+    isBot: allWinners.length > 0 && allWinners.every(w => w.isBot),
+    card: allWinners[0] ? cardFor(allWinners[0].card) : null,
+    drawn: game.drawn,
+    duration: WINNER_POPUP_SECONDS * 1000
+  });
+
+  if (!allWinners.length) console.log("🏁 No winner this round");
+  else console.log(`🏆 ${allWinners.length} winner(s), pool ${poolPrize} birr, share ${share} birr each`);
+
+  try {
+    await pool.query(
+      `UPDATE rounds SET phase='over', drawn=$1, winner_names=$2, winner_card=$3, prize=$4, ended_at=NOW()
+       WHERE id = (SELECT id FROM rounds ORDER BY id DESC LIMIT 1)`,
+      [game.drawn, allWinners.length ? allWinners.flatMap(w => w.names) : null, allWinners[0]?.card ?? null, poolPrize]
+    );
+  } catch (err) { console.error("round update:", err); }
+
+  sendState();
+
+  for (const winner of allWinners) if (winner.tgId) {
+    const balance = await getBalance(winner.tgId);
+    for (const ws of wss.clients) {
+      if (String(ws.tgId) === String(winner.tgId) && ws.readyState === 1) {
+        try { ws.send(JSON.stringify({ type: "balance", balance })); } catch {}
+      }
+    }
+  }
+
+  game.endTimer = setTimeout(() => startLobby(), WINNER_POPUP_SECONDS * 1000);
+}
+
+function clearTimers() {
+  if (game.lobbyTimer) { clearInterval(game.lobbyTimer); game.lobbyTimer = null; }
+  if (game.callTimer) { clearInterval(game.callTimer); game.callTimer = null; }
+  if (game.endTimer) { clearTimeout(game.endTimer); game.endTimer = null; }
+}
+
+async function getBalance(tgId) {
+  const r = await pool.query(`SELECT balance FROM users WHERE telegram_id = $1`, [tgId]);
+  return Number(r.rows[0]?.balance || 0);
+}
+
+// ============================================================
+// WEBSOCKET
+// ============================================================
+
+wss.on("connection", (ws) => {
+  ws.tgId = null;
+
+  ws.on("message", async (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
+
+    if (msg.type === "auth") {
+      const tg = validateInitData(msg.initData);
+      if (!tg) {
+        try { ws.send(JSON.stringify({ type: "error", msg: "Invalid Telegram authentication" })); } catch {}
+        return;
+      }
+      if (Number(tg.id) >= BOT_ID_BASE) {
+        try { ws.send(JSON.stringify({ type: "error", msg: "Invalid user" })); } catch {}
+        return;
+      }
+      ws.tgId = tg.id;
+
+      const { isNew, balance } = await ensureUser(tg, tg.start_param);
+      const names = [tg.first_name, tg.last_name].filter(Boolean).join(" ") || tg.username || `Player ${String(tg.id).slice(-4)}`;
+      if (!game.players.has(tg.id)) {
+        game.players.set(tg.id, { names: [names], isBot: false });
+      }
+
+      try { ws.send(JSON.stringify({ type: "balance", balance })); } catch {}
+      try { ws.send(JSON.stringify(publicState(tg.id))); } catch {}
+
+      if (isNew) {
+        try { ws.send(JSON.stringify({ type: "error", msg: `🎁 Welcome! You got ${WELCOME_BONUS} birr free.` })); } catch {}
+      }
+
+      if (game.phase === "lobby" && !game.lobbyTimer && game.players.size >= 1) {
+        startCountdown();
+      }
+      return;
+    }
+
+    if (msg.type === "join") {
+      if (!ws.tgId) {
+        try { ws.send(JSON.stringify({ type: "error", msg: "Not authenticated" })); } catch {}
+        return;
+      }
+      if (game.phase !== "lobby") {
+        try { ws.send(JSON.stringify({ type: "error", msg: "Round already started" })); } catch {}
+        return;
+      }
+
+      const requested = Array.isArray(msg.cards) ? msg.cards : [];
+      const player = game.players.get(ws.tgId);
+      if (!player) {
+        try { ws.send(JSON.stringify({ type: "error", msg: "Not registered" })); } catch {}
+        return;
+      }
+
+      const owned = [...game.cards.values()].filter(e => String(e.owner) === String(ws.tgId)).map(e => e.cardNo);
+      const taken = new Set([...game.cards.values()].map(e => e.cardNo));
+      const room = MAX_CARDS_PER_PLAYER - owned.length;
+
+      const valid = [];
+      for (const n of requested) {
+        if (!Number.isInteger(n) || n < 1 || n > TOTAL_CARDS) continue;
+        if (owned.includes(n) || valid.includes(n) || taken.has(n) || game.pendingCards.has(n)) continue;
+        valid.push(n);
+      }
+      const take = valid.slice(0, room);
+      const cost = take.length * CARD_PRICE;
+
+      if (!take.length) {
+        try { ws.send(JSON.stringify({ type: "error", msg: "No valid cards to buy" })); } catch {}
+        return;
+      }
+
+      for (const n of take) game.pendingCards.add(n);
+      let client;
+      try { client = await pool.connect(); }
+      catch (e) {
+        for (const n of take) game.pendingCards.delete(n);
+        console.error("join connection:", e);
+        try { ws.send(JSON.stringify({ type: "error", msg: "Could not connect to the database" })); } catch {}
+        return;
+      }
+
+      try {
+        await client.query("BEGIN");
+        const u = await client.query(`SELECT balance FROM users WHERE telegram_id = $1 FOR UPDATE`, [ws.tgId]);
+        const bal = Number(u.rows[0]?.balance || 0);
+        if (bal < cost) {
+          await client.query("ROLLBACK");
+          for (const n of take) game.pendingCards.delete(n);
+          try { ws.send(JSON.stringify({ type: "error", msg: `Not enough balance. Need ${cost} birr.` })); } catch {}
+          return;
+        }
+        await client.query(`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE telegram_id = $2`, [cost, ws.tgId]);
+        for (const n of take) {
+          await client.query(
+            `INSERT INTO transactions (telegram_id, type, amount, status, note) VALUES ($1,'card',$2,'completed',$3)`,
+            [ws.tgId, CARD_PRICE, `Card #${n}`]
+          );
+        }
+        await client.query("COMMIT");
+      } catch (e) {
+        await client.query("ROLLBACK");
+        console.error("join txn:", e);
+        for (const n of take) game.pendingCards.delete(n);
+        try { ws.send(JSON.stringify({ type: "error", msg: "Could not buy cards" })); } catch {}
+        return;
+      } finally {
+        client.release();
+      }
+
+      for (const n of take) {
+        game.pendingCards.delete(n);
+        game.cards.set(`${ws.tgId}:${n}`, { cardNo: n, owner: ws.tgId });
+      }
+
+      try { ws.send(JSON.stringify({ type: "balance", balance: await getBalance(ws.tgId) })); } catch {}
+      sendState();
+
+      if (!game.lobbyTimer && game.phase === "lobby" && game.cards.size > 0) {
+        startCountdown();
+      }
+      return;
+    }
+
+    if (msg.type === "leave") {
+      if (!ws.tgId || game.phase !== "lobby") return;
+      const toRemove = [...game.cards.entries()].filter(([k, e]) => String(e.owner) === String(ws.tgId));
+      if (!toRemove.length) return;
+      let total = 0;
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        for (const [k, e] of toRemove) {
+          total += CARD_PRICE;
+          game.cards.delete(k);
+          await client.query(
+            `INSERT INTO transactions (telegram_id, type, amount, status, note) VALUES ($1,'refund',$2,'completed',$3)`,
+            [ws.tgId, CARD_PRICE, `Undo card #${e.cardNo}`]
+          );
+        }
+        await client.query(`UPDATE users SET balance = balance + $1, updated_at = NOW() WHERE telegram_id = $2`, [total, ws.tgId]);
+        await client.query("COMMIT");
+      } catch (e) {
+        await client.query("ROLLBACK");
+        console.error("leave txn:", e);
+        try { ws.send(JSON.stringify({ type: "error", msg: "Could not undo cards" })); } catch {}
+        return;
+      } finally { client.release(); }
+
+      try { ws.send(JSON.stringify({ type: "balance", balance: await getBalance(ws.tgId) })); } catch {}
+      sendState();
+      return;
+    }
+  });
+
+  ws.on("close", () => {});
+  ws.on("error", () => {});
+});
+
+// ============================================================
+// REST — USER
+// ============================================================
+
+app.get("/api/me", authMiddleware, async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT telegram_id, username, first_name, last_name, balance, referred_by FROM users WHERE telegram_id = $1`,
+      [req.tgUser.id]
+    );
+    const u = r.rows[0];
+    res.json({
+      balance: Number(u?.balance || 0),
+      tg: { id: req.tgUser.id, username: req.tgUser.username, first_name: req.tgUser.first_name },
+      tb: { number: TB_NUMBER, name: TB_NAME },
+      botUsername: BOT_USERNAME,
+      refCode: `ref_${req.tgUser.id}`,
+      minDeposit: MIN_DEPOSIT,
+      maxDeposit: MAX_DEPOSIT
+    });
+  } catch (err) { console.error(err); res.status(500).json({ error: "Unable to load user" }); }
+});
+
+app.get("/api/history", authMiddleware, async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT id, type, amount, status, note, created_at FROM transactions WHERE telegram_id = $1 ORDER BY id DESC LIMIT 100`,
+      [req.tgUser.id]
+    );
+    res.json({ items: r.rows.map(x => ({ kind: x.type, amount: Number(x.amount), status: x.status, note: x.note, at: x.created_at })) });
+  } catch (err) { console.error(err); res.status(500).json({ error: "Unable to load history" }); }
+});
+
+app.post("/api/deposit", authMiddleware, async (req, res) => {
+  const amount = Number(req.body?.amount);
+  const txId = String(req.body?.txId || "").trim().toUpperCase();
+
+  if (!Number.isFinite(amount) || amount < MIN_DEPOSIT) return res.status(400).json({ error: `Minimum deposit is ${MIN_DEPOSIT} birr` });
+  if (amount > MAX_DEPOSIT) return res.status(400).json({ error: `Maximum deposit is ${MAX_DEPOSIT} birr` });
+  if (!txId || txId.length > 16) return res.status(400).json({ error: "Invalid transaction ID" });
+
+  try {
+    const dupe = await pool.query(`SELECT id FROM transactions WHERE tx_id = $1 LIMIT 1`, [txId]);
+    if (dupe.rows.length) return res.status(400).json({ error: "This transaction ID was already used" });
+
+    await pool.query(
+      `INSERT INTO transactions (telegram_id, type, amount, status, tx_id)
+       VALUES ($1, 'deposit', $2, 'pending', $3)`,
+      [req.tgUser.id, amount, txId]
+    );
+
+    if (ADMIN_TG_ID) {
+      await tgNotify(ADMIN_TG_ID,
+        `💰 <b>Deposit request</b>\n\n` +
+        `User: <b>${req.tgUser.first_name || req.tgUser.id}</b> (${req.tgUser.id})\n` +
+        `Amount: <b>${amount} birr</b>\n` +
+        `Tx ID: <code>${txId}</code>\n\n` +
+        `Approve: <code>/approve ${txId}</code>`
+      );
+    }
+    res.json({ ok: true });
+  } catch (err) { console.error(err); res.status(500).json({ error: "Deposit failed" }); }
+});
+
+app.post("/api/withdraw", authMiddleware, async (req, res) => {
+  const amount = Number(req.body?.amount);
+  const phone = String(req.body?.phone || "").trim();
+
+  if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: "Invalid amount" });
+  if (amount < MIN_DEPOSIT_FOR_WITHDRAWAL) return res.status(400).json({ error: `Minimum withdrawal is ${MIN_DEPOSIT_FOR_WITHDRAWAL} birr` });
+  if (!/^0?9\d{8}$/.test(phone)) return res.status(400).json({ error: "Invalid Telebirr phone number" });
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const u = await client.query(`SELECT balance FROM users WHERE telegram_id = $1 FOR UPDATE`, [req.tgUser.id]);
+    const bal = Number(u.rows[0]?.balance || 0);
+    if (bal < amount) { await client.query("ROLLBACK"); return res.status(400).json({ error: "Insufficient balance" }); }
+
+    await client.query(`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE telegram_id = $2`, [amount, req.tgUser.id]);
+    await client.query(
+      `INSERT INTO transactions (telegram_id, type, amount, status, phone)
+       VALUES ($1, 'withdraw', $2, 'pending', $3)`,
+      [req.tgUser.id, amount, phone]
+    );
+    await client.query("COMMIT");
+
+    if (ADMIN_TG_ID) {
+      await tgNotify(ADMIN_TG_ID,
+        `🏧 <b>Withdrawal request</b>\n\n` +
+        `User: <b>${req.tgUser.first_name || req.tgUser.id}</b> (${req.tgUser.id})\n` +
+        `Amount: <b>${amount} birr</b>\n` +
+        `Phone: <code>${phone}</code>\n\n` +
+        `Review in the admin panel.`
+      );
+    }
+
+    res.json({ balance: await getBalance(req.tgUser.id) });
+  } catch (err) { await client.query("ROLLBACK"); console.error(err); res.status(500).json({ error: "Withdrawal failed" }); }
+  finally { client.release(); }
+});
+
+app.post("/api/promo", authMiddleware, async (req, res) => {
+  const code = String(req.body?.code || "").trim().toUpperCase();
+  if (!code) return res.status(400).json({ error: "Enter a promo code" });
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const p = await client.query(`SELECT * FROM promo_codes WHERE code=$1 AND active=TRUE FOR UPDATE`, [code]);
+    if (!p.rows.length) { await client.query("ROLLBACK"); return res.status(400).json({ error: "Invalid promo code" }); }
+    const promo = p.rows[0];
+    if (promo.uses >= promo.max_uses) { await client.query("ROLLBACK"); return res.status(400).json({ error: "This code has been fully used" }); }
+    const already = await client.query(`SELECT 1 FROM promo_redemptions WHERE telegram_id=$1 AND code=$2`, [req.tgUser.id, code]);
+    if (already.rows.length) { await client.query("ROLLBACK"); return res.status(400).json({ error: "You already used this code" }); }
+
+    await client.query(`UPDATE promo_codes SET uses = uses + 1 WHERE code = $1`, [code]);
+    await client.query(`INSERT INTO promo_redemptions (telegram_id, code) VALUES ($1, $2)`, [req.tgUser.id, code]);
+    await client.query(`UPDATE users SET balance = balance + $1, updated_at = NOW() WHERE telegram_id = $2`, [promo.amount, req.tgUser.id]);
+    await client.query(
+      `INSERT INTO transactions (telegram_id, type, amount, status, note)
+       VALUES ($1, 'promo', $2, 'completed', $3)`,
+      [req.tgUser.id, promo.amount, `Promo ${code}`]
+    );
+    await client.query("COMMIT");
+
+    res.json({ amount: Number(promo.amount), balance: await getBalance(req.tgUser.id) });
+  } catch (err) { await client.query("ROLLBACK"); console.error(err); res.status(500).json({ error: "Promo failed" }); }
+  finally { client.release(); }
+});
+
+// ============================================================
+// ADMIN (Telegram bot + HTTP)
+// ============================================================
+
+function isAdmin(req) {
+  return req.tgUser && String(req.tgUser.id) === ADMIN_TG_ID;
+}
+
+app.post("/api/admin/approve", authMiddleware, async (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: "Not admin" });
+  const txId = String(req.body?.txId || "").trim().toUpperCase();
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const t = await client.query(`SELECT * FROM transactions WHERE tx_id=$1 AND type='deposit' FOR UPDATE`, [txId]);
+    if (!t.rows.length) { await client.query("ROLLBACK"); return res.status(404).json({ error: "Not found" }); }
+    const tx = t.rows[0];
+    if (tx.status !== "pending") { await client.query("ROLLBACK"); return res.status(400).json({ error: "Already processed" }); }
+
+    await client.query(`UPDATE transactions SET status='approved', auto=TRUE WHERE id=$1`, [tx.id]);
+    await client.query(`UPDATE users SET balance = balance + $1, updated_at = NOW() WHERE telegram_id = $2`, [tx.amount, tx.telegram_id]);
+    await client.query("COMMIT");
+
+    await tgNotify(tx.telegram_id, `✅ Your deposit of <b>${tx.amount} birr</b> has been approved.`);
+    res.json({ ok: true });
+  } catch (err) { await client.query("ROLLBACK"); console.error(err); res.status(500).json({ error: "Approve failed" }); }
+  finally { client.release(); }
+});
+
+app.post("/api/admin/reject", authMiddleware, async (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: "Not admin" });
+  const txId = String(req.body?.txId || "").trim().toUpperCase();
+  try {
+    const t = await pool.query(`SELECT * FROM transactions WHERE tx_id=$1 AND type='deposit'`, [txId]);
+    if (!t.rows.length) return res.status(404).json({ error: "Not found" });
+    await pool.query(`UPDATE transactions SET status='rejected' WHERE id=$1`, [t.rows[0].id]);
+    await tgNotify(t.rows[0].telegram_id, `❌ Your deposit of <b>${t.rows[0].amount} birr</b> was rejected.`);
+    res.json({ ok: true });
+  } catch (err) { console.error(err); res.status(500).json({ error: "Reject failed" }); }
+});
+
+app.get("/api/admin/pending", authMiddleware, async (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: "Not admin" });
+  try {
+    const r = await pool.query(
+      `SELECT id, telegram_id, type, amount, status, tx_id, phone, note, created_at
+       FROM transactions WHERE status='pending' ORDER BY id DESC LIMIT 200`
+    );
+    res.json({ items: r.rows });
+  } catch (err) { console.error(err); res.status(500).json({ error: "Failed" }); }
+});
+
+// ============================================================
+// HEALTH + FALLBACK
+// ============================================================
+
+app.get("/health", async (req, res) => {
+  try {
+    await pool.query("SELECT 1");
+    res.json({
+      ok: true, ready: startupReady, db: "connected",
+      botToken: !!BOT_TOKEN, game: game?.phase || "starting",
+      bots: BOT_COUNT, uptime: Math.floor(process.uptime())
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.use((req, res, next) => {
+  if (req.path.startsWith("/api") || req.path.startsWith("/ws")) return next();
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
+
+// ============================================================
+// BOOT
+// ============================================================
+
+server.listen(PORT, "0.0.0.0", async () => {
+  console.log(`🎱 Zoma Bingo on :${PORT}`);
+  console.log(`💵 CARD_PRICE=${CARD_PRICE}  🏆 HOUSE_CUT=${HOUSE_CUT}`);
+  console.log(`👥 MIN_PLAYERS=${MIN_PLAYERS_TO_START}  🤖 BOT_COUNT=${BOT_COUNT}  💰 BOT_BALANCE=${BOT_BALANCE}`);
+  console.log(`🎁 WELCOME_BONUS=${WELCOME_BONUS} birr  🏆 POPUP=${WINNER_POPUP_SECONDS}s`);
+  console.log(`💳 TB_NUMBER=${TB_NUMBER}  TB_NAME=${TB_NAME}`);
+
+  try {
+    await initDatabase();
+    console.log("✅ Database ready");
+    await seedBots();
+    startupReady = true;
+    startLobby();
+  } catch (err) {
+    console.error("❌ Startup error:", err);
+  }
+});
+
+async function shutdown(sig) {
+  console.log(`🛑 ${sig}`);
+  clearTimers();
+  for (const ws of wss.clients) { try { ws.close(); } catch {} }
+  try { await pool.end(); } catch {}
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 5000);
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
